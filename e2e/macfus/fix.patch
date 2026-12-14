@@ -1,0 +1,127 @@
+diff --git a/src/ipc.rs b/src/ipc.rs
+index 16e859096..b4c4a461c 100644
+--- a/src/ipc.rs
++++ b/src/ipc.rs
+@@ -683,6 +683,10 @@ pub(crate) async fn start_with_listener(postfix: &str, mut incoming: Incoming) {
+                                     #[cfg(any(target_os = "linux", target_os = "macos"))]
+                                     if postfix == crate::POSTFIX_SERVICE {
+                                         if matches!(&data, Data::SyncConfig(_)) {
++                                            #[cfg(target_os = "macos")]
++                                            if !ipc_auth::is_active_sync_peer(&stream) {
++                                                break;
++                                            }
+                                             if let Err(err) = unix_credentials::verify_sync_client(&stream).await {
+                                                 ipc_auth::log_rejected_sync_client(err);
+                                                 break;
+@@ -1575,6 +1579,12 @@ fn running_server_uids_for_current_exe() -> ResultType<Vec<u32>> {
+     Ok(server_uids)
+ }
+ 
++/// Whether this non-root process's user has the console, so root's service syncs config with it.
++#[cfg(target_os = "macos")]
++pub(crate) fn is_current_user_active() -> bool {
++    active_uid() == Some(unsafe { hbb_common::libc::geteuid() })
++}
++
+ #[cfg(any(target_os = "linux", target_os = "macos"))]
+ fn user_main_ipc_server_uid() -> ResultType<u32> {
+     let server_uids = running_server_uids_for_current_exe()?;
+diff --git a/src/ipc/auth.rs b/src/ipc/auth.rs
+index 34d4e8b66..183277fec 100644
+--- a/src/ipc/auth.rs
++++ b/src/ipc/auth.rs
+@@ -654,6 +654,17 @@ pub(crate) fn authorize_user_server_process(
+     paths_refer_to_same_file(&peer_exe, &expected_path)
+ }
+ 
++/// A user's `--server` keeps its `_service` connection after a fast user switch, so the check made
++/// when it connected no longer says who has the console. Check again for every sync.
++#[cfg(target_os = "macos")]
++pub(super) fn is_active_sync_peer(stream: &Connection) -> bool {
++    let (authorized, peer_uid, active_uid) = stream.service_authorization_status();
++    if !authorized {
++        log_rejected_service_connection(crate::POSTFIX_SERVICE, peer_uid, active_uid);
++    }
++    authorized
++}
++
+ #[cfg(windows)]
+ pub(crate) fn authorize_windows_main_ipc_connection(stream: &Connection, postfix: &str) -> bool {
+     let (
+diff --git a/src/server.rs b/src/server.rs
+index a25c9cbd8..2db5fe67e 100644
+--- a/src/server.rs
++++ b/src/server.rs
+@@ -842,15 +842,14 @@ async fn wait_initial_config_sync() {
+ 
+     // Non-server process should not block startup, but still keeps background sync/watch alive.
+     if !crate::is_server() {
+-        tokio::spawn(async move {
+-            sync_and_watch_config_dir(None).await;
+-        });
++        tokio::spawn(async move { while sync_and_watch_config_dir(None).await {} });
+         return;
+     }
+ 
+     let (sync_done_tx, mut sync_done_rx) = tokio::sync::oneshot::channel::<()>();
+     tokio::spawn(async move {
+-        sync_and_watch_config_dir(Some(sync_done_tx)).await;
++        let mut sync_done_tx = Some(sync_done_tx);
++        while sync_and_watch_config_dir(sync_done_tx.take()).await {}
+     });
+ 
+     // Server process waits up to N seconds for initial root->local sync to reduce stale-start window.
+@@ -866,8 +865,24 @@ async fn wait_initial_config_sync() {
+     }
+ }
+ 
++/// With fast user switching, every logged-in user keeps a `--server`, and root's service only syncs
++/// with the user at the console. Time spent switched away must not use up the attempts.
++#[cfg(target_os = "macos")]
++async fn wait_until_at_console() {
++    if crate::ipc::is_current_user_active() {
++        return;
++    }
++    log::info!("another session has the console, config sync waits until this user is back");
++    while !crate::ipc::is_current_user_active() {
++        hbb_common::sleep(1.0).await;
++    }
++    log::info!("back at the console, syncing config with root");
++}
++
++/// Returns true on macOS when another session took the console after the sync: the caller starts
++/// over, so root's config is pulled again before this copy, changed meanwhile, could overwrite it.
+ #[cfg(any(target_os = "macos", target_os = "linux"))]
+-async fn sync_and_watch_config_dir(sync_done_tx: Option<tokio::sync::oneshot::Sender<()>>) {
++async fn sync_and_watch_config_dir(sync_done_tx: Option<tokio::sync::oneshot::Sender<()>>) -> bool {
+     let mut cfg0 = (Config::get(), Config2::get());
+     let mut synced = false;
+     let mut is_root_config_empty = false;
+@@ -877,6 +892,8 @@ async fn sync_and_watch_config_dir(sync_done_tx: Option<tokio::sync::oneshot::Se
+     use hbb_common::sleep;
+     for i in 1..=tries {
+         sleep(i as f32 * CONFIG_SYNC_INTERVAL_SECS).await;
++        #[cfg(target_os = "macos")]
++        wait_until_at_console().await;
+         match crate::ipc::connect_root_service(1000).await {
+             Ok(mut conn) => {
+                 if !synced {
+@@ -937,6 +954,10 @@ async fn sync_and_watch_config_dir(sync_done_tx: Option<tokio::sync::oneshot::Se
+ 
+                 loop {
+                     sleep(CONFIG_SYNC_INTERVAL_SECS).await;
++                    #[cfg(target_os = "macos")]
++                    if !crate::ipc::is_current_user_active() {
++                        return true;
++                    }
+                     let cfg = (Config::get(), Config2::get());
+                     let should_sync = cfg != cfg0 || (is_root_config_empty && !cfg.0.is_empty());
+                     if should_sync {
+@@ -984,6 +1005,7 @@ async fn sync_and_watch_config_dir(sync_done_tx: Option<tokio::sync::oneshot::Se
+         let _ = tx.send(());
+     }
+     log::warn!("skipped config sync");
++    false
+ }
+ 
+ #[tokio::main(flavor = "current_thread")]

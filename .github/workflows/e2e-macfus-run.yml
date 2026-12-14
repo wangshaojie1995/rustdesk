@@ -1,0 +1,51 @@
+# Throwaway: macOS fast-user-switching config sync e2e. The first line of e2e/macfus/RUN is the id
+# of the build run whose apps are tested. Logs leave the runner only encrypted.
+name: macOS FUS config sync e2e
+
+on:
+  push:
+    branches: [e2e/macfus]
+    paths: [e2e/macfus/RUN]
+
+permissions:
+  contents: read
+  actions: read
+
+jobs:
+  macos:
+    runs-on: macos-latest
+    timeout-minutes: 40
+    strategy:
+      fail-fast: false
+      matrix:
+        variant: [base, pr]
+    steps:
+      - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4
+        with:
+          persist-credentials: false
+          sparse-checkout: e2e/macfus
+
+      - id: build
+        run: echo "run=$(head -n 1 e2e/macfus/RUN)" >> "$GITHUB_OUTPUT"
+
+      - uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
+        with:
+          name: rustdesk-macos-aarch64-${{ matrix.variant }}
+          path: ${{ runner.temp }}/rd
+          run-id: ${{ steps.build.outputs.run }}
+          github-token: ${{ github.token }}
+
+      - name: Unpack RustDesk
+        run: cd "$RUNNER_TEMP/rd" && ditto -x -k RustDesk.app.zip .
+
+      - name: Run the scenarios
+        run: bash e2e/macfus/run.sh "$RUNNER_TEMP/rd/RustDesk.app" ${{ matrix.variant }}
+
+      - if: always()
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        with:
+          name: macos-${{ matrix.variant }}
+          path: |
+            ${{ runner.temp }}/rfus/out/summary.txt
+            ${{ runner.temp }}/rfus/out/logs.tar.enc
+            ${{ runner.temp }}/rfus/out/logs.key.enc
