@@ -218,7 +218,8 @@ def calibrate(w, h):
     mouse has to arrive on the peer as a left click at the place it was made. That tap is the control."""
     global TOUCH
     d, notes = DPR, []
-    for i, drv in enumerate((Evdev(w, h), Evdev(w, h, mirrored=True), Monkey())):
+    peer_buttons_up()
+    for i, drv in enumerate((Evdev(w, h), Evdev(w, h), Evdev(w, h, mirrored=True), Monkey())):
         if not drv.ok():
             notes.append(f"{drv.name}: no touch screen device")
             continue
@@ -269,6 +270,14 @@ def arrivals():
 def clear_dots():
     run("docker", "exec", "-u", "ubuntu", "srv", "touch", "/tmp/clicks.log.clear")
     time.sleep(1.5)
+
+
+def peer_buttons_up():
+    """Lets go of the peer's mouse buttons. A button the session left down makes its X server drop the
+    next press of that button, so the tap after it would look lost."""
+    run("docker", "exec", "-u", "ubuntu", "srv", "env", "DISPLAY=:0", "xdotool", "mouseup", "1", "mouseup", "2",
+        "mouseup", "3")
+    time.sleep(0.5)
 
 
 def strips(im):
@@ -391,6 +400,7 @@ def extras(x4, y4):
     result("held_button", f"left button held 11 s without moving; after 4 s the peer had {[e[1] for e in mid_hold]}; "
                           f"mouse shrank during the hold: {'yes' if shrank else 'no'}; after lifting the peer had "
                           f"{[(e[1], round(e[0] - t0, 1)) for e in ev]}")
+    peer_buttons_up()
 
     # B. The big mouse dragged to the right edge, then left alone until it shrinks.
     TOUCHES.append(("after-hold", 0, 0, time.time()))

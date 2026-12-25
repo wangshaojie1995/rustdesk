@@ -147,6 +147,9 @@ run_variant() { # v155|before|after
   rotate 1
   shot "$V-landscape"
   # As the recorder's user: /tmp is sticky, so root can neither truncate its log nor leave it a file it can remove.
+  # A variant must not inherit a button the one before left down on the peer.
+  docker exec -u ubuntu -e DISPLAY=:0 srv xdotool mouseup 1 mouseup 2 mouseup 3 || true
+  sleep 1
   docker exec -u ubuntu srv sh -c ': > /tmp/clicks.log; touch /tmp/clicks.log.clear'
   sleep 2
 
