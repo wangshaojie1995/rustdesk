@@ -1,0 +1,13 @@
+[package]
+name = "camtest"
+version = "0.1.0"
+edition = "2021"
+
+[dependencies]
+nokhwa = { git = "https://github.com/rustdesk-org/nokhwa.git", rev = "f149b074d081004920495f04444503a2379ca795", features = ["input-native"] }
+
+[profile.release]
+panic = "abort"
+debug = 1
+
+[workspace]

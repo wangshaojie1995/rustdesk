@@ -1,0 +1,53 @@
+# Throwaway: issue #17847, View Camera crash in Media Foundation teardown (branch e2e/i17847-camera).
+name: i17847-camera
+on:
+  push:
+    branches: [e2e/i17847-camera]
+permissions:
+  contents: read
+env:
+  VCAM_SHA: 58b6d4b0e0c2c97fdffd66d23e7c8da6b89f570d
+jobs:
+  probe:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { os: windows-2025, plat: x64 }
+          - { os: windows-11-arm, plat: ARM64 }
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 45
+    env:
+      PLAT: ${{ matrix.plat }}
+      OUT: ${{ github.workspace }}\out
+    steps:
+      - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4
+        with:
+          persist-credentials: false
+      - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4
+        with:
+          repository: smourier/VCamSample
+          ref: ${{ env.VCAM_SHA }}
+          path: vcam
+          persist-credentials: false
+      - name: System
+        shell: pwsh
+        run: e2e/system.ps1
+      - name: Build the virtual camera
+        shell: pwsh
+        run: e2e/vcam/build.ps1
+      - name: Build the test program
+        shell: pwsh
+        run: |
+          cd e2e/camtest
+          cargo build --release 2>&1 | Select-Object -Last 15
+          if (!(Test-Path target/release/camtest.exe)) { exit 1 }
+      - name: Test
+        shell: pwsh
+        run: e2e/stage1.ps1
+      - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        if: always()
+        with:
+          name: out-${{ matrix.os }}
+          path: ${{ env.OUT }}
+          retention-days: 5
