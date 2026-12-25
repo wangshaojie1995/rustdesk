@@ -2,7 +2,7 @@
 //! (libs/scrap/src/common/camera.rs), on the same threads: the connection's worker thread lists the
 //! cameras and opens each once for its resolution, the video service thread then opens it to capture.
 //!
-//! camtest <rounds> <frames> [hold-com]
+//! camtest <rounds> <frames> [hold-com] [quiet]
 //! hold-com: the main thread keeps COM initialised, as the Flutter runner (main.cpp) does in the GUI
 //! process, where the server of the portable version runs. `--server` has no such thread.
 use nokhwa::{
@@ -35,7 +35,12 @@ fn loaded() -> String {
         .join(" ")
 }
 
+static QUIET: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
 fn step(s: &str) {
+    if QUIET.load(std::sync::atomic::Ordering::Relaxed) && !s.contains("FAILED") {
+        return;
+    }
     println!("  [{:>6}] {s}; {}", unsafe { GetCurrentThreadId() }, loaded());
 }
 
@@ -114,12 +119,20 @@ fn main() {
     if hold {
         println!("main thread: CoInitializeEx {:#x}", unsafe { CoInitializeEx(std::ptr::null_mut(), 2) });
     }
+    let quiet = a.iter().any(|s| s == "quiet");
+    let (mut unloaded, t) = (0, Instant::now());
     for r in 1..=rounds {
-        println!("round {r}");
+        QUIET.store(quiet && r > 1, std::sync::atomic::Ordering::Relaxed);
+        if !quiet || r % 25 == 1 {
+            println!("round {r}, {} ms", t.elapsed().as_millis());
+        }
+        if r > 1 && loaded().contains("FrameServerClient=-") {
+            unloaded += 1;
+        }
         let n = thread::spawn(login).join().unwrap();
         if n > 0 && frames > 0 {
             thread::spawn(move || capture(frames)).join().unwrap();
         }
     }
-    println!("END: all {rounds} rounds done, no crash");
+    println!("END: all {rounds} rounds done, no crash; FrameServerClient.dll was unloaded at the start of {unloaded} of them");
 }
