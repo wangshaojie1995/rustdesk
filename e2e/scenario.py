@@ -25,6 +25,7 @@ the widget is 112 x 138, the body 80 x 120 at (14, 18), the close button's disc 
 centre at (103, 9), the drag area the lower 64 dp of the body. Shrinking moves the widget by (84, 12)
 and scales it to 0.3: the small body is 24 x 36.
 """
+import math
 import os
 import re
 import subprocess
@@ -152,6 +153,14 @@ class Evdev:
 
     def up(self):
         sh(self._up())
+
+    def path(self, pts, wait=0.03):
+        """One finger along pts; it stays down."""
+        sh(self._down(*pts[0]) + "sleep 0.15;" + "".join(self._move(*p) + f"sleep {wait};" for p in pts[1:]))
+
+    def two_taps(self, a, b):
+        """Two taps at two places within the double tap wait."""
+        sh(self._down(*a) + "sleep 0.04;" + self._up() + "sleep 0.05;" + self._down(*b) + "sleep 0.04;" + self._up())
 
 
 class Monkey:
@@ -371,59 +380,115 @@ def draw_map(base, body, pts, name):
         os.path.join(OUT, "shots", f"{V}-{name}-crop.png"))
 
 
+def expand(label, x, y):
+    """Where the close button of the big mouse is, near the place x, y it had last; taps the small mouse first."""
+    d = DPR
+    box = (x - 60 * d, y - 60 * d, x + 60 * d, y + 60 * d)
+    c = disc(shot(f"{label}-0"), box)
+    if c is None:
+        tap(label, x - 7 * d, y + 23.7 * d, 0.5)
+        c = disc(shot(f"{label}-1"), box)
+    return c
+
+
+def pointer():
+    out = run("docker", "exec", "-u", "ubuntu", "srv", "env", "DISPLAY=:0", "xdotool", "getmouselocation").stdout.decode()
+    m = re.search(r"x:(\d+) y:(\d+)", out)
+    return (int(m.group(1)), int(m.group(2))) if m else None
+
+
 def extras(x4, y4):
-    """Two behaviours the fix does not touch, measured once. x4, y4: where the close button was when
-    the mouse last shrank; the small mouse is 7 dp left of and 23.7 dp below that point."""
+    """x4, y4: where the close button was when the mouse last shrank; the small mouse is 7 dp left of and
+    23.7 dp below that point."""
     d = DPR
     if x4 is None:
         return
-    # A. A virtual mouse button held without moving while the mouse shrinks by itself.
-    tap("expand-3", x4 - 7 * d, y4 + 23.7 * d, 0.5)
-    im = shot("s11-expanded-3")
-    c = disc(im, (x4 - 60 * d, y4 - 60 * d, x4 + 60 * d, y4 + 60 * d))
+    # C. A canvas tap where the small mouse is about to appear (right of the big body, below the close
+    # button), then the close button within the 300 ms the canvas waits for a double tap.
+    c = expand("s11-before-race", x4, y4)
     if c is None:
-        result("held_button", "close button NOT FOUND, not run")
-        return
+        return result("race", "close button NOT FOUND, not run")
     x5, y5 = c[0], c[1]
+    spot = (round(x5 - 2 * d), round(y5 + 26 * d))
+    TOUCHES.append(("race", *spot, time.time()))
+    t0 = time.time()
+    TOUCH.two_taps(spot, (round(x5), round(y5)))
+    time.sleep(1.5)
+    ev = [(e[1], e[2], e[3:]) for e in events() if e[0] >= t0 and e[1] == "press"]
+    want = remote(*spot)
+    small = disc(shot("s12-after-race"), (x5 - 60 * d, y5 - 60 * d, x5 + 60 * d, y5 + 60 * d)) is None
+    result("race", f"tap at {tuple(round(v) for v in want)} of the remote screen, then the close button: "
+                   f"{'arrived ' + str(ev) if ev else 'LOST'}; mouse shrank: {'yes' if small else 'no'}")
+
+    # D. The wheel: from its up arrow a quarter turn around the middle of the body.
+    c = expand("s13-before-wheel", x5, y5)
+    if c is None:
+        return result("wheel", "close button NOT FOUND, not run")
+    x5, y5 = c[0], c[1]
+    mx, my, r = x5 - 49 * d, y5 + 69 * d, 51 * d
+    pts = [(mx + r * math.cos(math.radians(a)), my + r * math.sin(math.radians(a))) for a in range(-90, 1, 5)]
+    TOUCHES.append(("wheel", *(round(v) for v in pts[0]), time.time()))
+    t0 = time.time()
+    TOUCH.path(pts)
+    shot("s14-wheel")
+    TOUCH.up()
+    time.sleep(1)
+    ev = [e[2] for e in events() if e[0] >= t0 and e[1] == "press"]
+    result("wheel", f"a quarter turn sent {len(ev)} wheel steps, buttons {sorted(set(ev))}")
+    t0 = time.time()
+    tap("after-wheel", x5 - 9 * d + 80 * d, y5 + 69 * d, 1.2)
+    ev = [e for e in events() if e[0] >= t0 and e[1] == "press" and e[2] == 1]
+    result("after_wheel", f"a canvas tap 80 dp right of the mouse {'arrived' if ev else 'LOST'}")
+
+    # A. A virtual mouse button held without moving for longer than the 7 s after which the mouse shrinks.
+    c = expand("s15-before-hold", x5, y5)
+    if c is None:
+        return result("held_button", "close button NOT FOUND, not run")
+    x5, y5 = c[0], c[1]
+    box = (x5 - 60 * d, y5 - 60 * d, x5 + 60 * d, y5 + 60 * d)
     lx, ly = round(x5 - 75 * d), round(y5 + 36 * d)
     TOUCHES.append(("hold-left", lx, ly, time.time()))
     t0 = time.time()
     TOUCH.down(lx, ly)
-    time.sleep(4)
-    mid_hold = [e for e in events() if e[0] >= t0]
-    time.sleep(5.5)
-    im = shot("s12-held-9s")
-    shrank = disc(im, (x5 - 60 * d, y5 - 60 * d, x5 + 60 * d, y5 + 60 * d)) is None
+    time.sleep(9.5)
+    shrank = disc(shot("s16-held-9s"), box) is None
     TOUCH.up()
-    time.sleep(2)
+    time.sleep(1)
     ev = [e for e in events() if e[0] >= t0]
-    result("held_button", f"left button held 11 s without moving; after 4 s the peer had {[e[1] for e in mid_hold]}; "
-                          f"mouse shrank during the hold: {'yes' if shrank else 'no'}; after lifting the peer had "
-                          f"{[(e[1], round(e[0] - t0, 1)) for e in ev]}")
+    result("held_button", f"left button held 11 s without moving: mouse shrank under the finger: {'yes' if shrank else 'no'}; "
+                          f"the peer had {[(e[1], round(e[0] - t0, 1)) for e in ev]}")
     peer_buttons_up()
+    time.sleep(8)
+    result("after_hold", f"9 s after the finger was lifted the mouse is {'small' if disc(shot('s17-after-hold'), box) is None else 'STILL BIG'}")
 
-    # B. The big mouse dragged to the right edge, then left alone until it shrinks.
+    # B. The big mouse dragged to the right edge and held there, then left alone until it shrinks.
     TOUCHES.append(("after-hold", 0, 0, time.time()))
-    im = shot("s13-before-edge")
-    c = disc(im, (x5 - 60 * d, y5 - 60 * d, x5 + 60 * d, y5 + 60 * d))
+    c = expand("s18-before-edge", x5, y5)
     if c is None:
-        tap("expand-4", x5 - 7 * d, y5 + 23.7 * d, 0.5)
-        c = disc(shot("s13b-expanded-4"), (x5 - 60 * d, y5 - 60 * d, x5 + 60 * d, y5 + 60 * d))
-    if c is None:
-        result("right_edge", "close button NOT FOUND, not run")
-        return
+        return result("right_edge", "close button NOT FOUND, not run")
+    im = shot("s18-size")
     w, h = im.size
-    drag("drag-to-edge", c[0] - 49 * d, c[1] + 97 * d, w, 0, 2000)
-    im = shot("s14-big-at-edge")
+    sx, sy = c[0] - 49 * d, c[1] + 97 * d
+    TOUCHES.append(("drag-to-edge", round(sx), round(sy), time.time()))
+    TOUCH.path([(sx + (w - 4 - sx) * i / 40, sy) for i in range(41)])
+    # The finger can go no further than the screen's edge: more of the way comes from a second drag.
+    time.sleep(0.3)
+    TOUCH.up()
+    c2 = disc(shot("s19-first-drag"), (0, c[1] - 60 * d, w, c[1] + 160 * d))
+    gx = (c2[0] - 49 * d) if c2 else w - 30 * d
+    TOUCHES.append(("drag-to-edge-2", round(gx), round(sy), time.time()))
+    TOUCH.path([(gx + (w - 4 - gx) * i / 40, sy) for i in range(41)])
+    time.sleep(4)
+    at = pointer()
+    im = shot("s20-big-at-edge")
+    TOUCH.up()
     band = (0, c[1] - 60 * d, w, c[1] + 160 * d)
     e = disc(im, band)
     low = min(c[1] + 150 * d, h - 72 * d)  # above the round button in the corner
-    bb = blob(im, (w - 80 * d, c[1] - 30 * d, w, low))
-    result("right_edge_big", f"close button {'visible at x=%.1fdp' % (e[0] / d) if e else 'NOT VISIBLE'}; what shows in the "
-                             f"last 80 dp of the screen: {'x %.1f..%.1fdp' % (bb[0] / d, bb[2] / d) if bb else 'nothing'} "
-                             f"(screen {w / d:.1f}dp wide)")
+    result("right_edge_big", f"close button {'visible at x=%.1fdp' % (e[0] / d) if e else 'NOT VISIBLE'} (screen {w / d:.1f}dp wide); "
+                             f"after 4 s there the peer's pointer is at {at} of {PEER}")
     time.sleep(9.5)
-    im = shot("s15-small-at-edge")
+    im = shot("s21-small-at-edge")
     bb = blob(im, (w - 80 * d, c[1] - 30 * d, w, low))
     result("right_edge_small", f"after it shrank by itself: {'small mouse at x %.1f..%.1fdp' % (bb[0] / d, bb[2] / d) if bb else 'NO MOUSE ON SCREEN'}")
 

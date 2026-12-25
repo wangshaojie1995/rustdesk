@@ -303,6 +303,8 @@ class _FloatingMouseState extends State<FloatingMouse> {
       _cursorModel.removeBlockedRect(_lastBlockedRect!);
       _lastBlockedRect = null;
     }
+    // The rect is for the gaps of the big mouse. The small one has none worth it.
+    if (!_isExpanded) return;
     final context = _mouseWidgetKey.currentContext;
     if (context == null) return;
     final renderBox = context.findRenderObject() as RenderBox?;
@@ -378,7 +380,8 @@ class _FloatingMouseState extends State<FloatingMouse> {
     Offset newPosition = _position + delta;
     double minX = 0;
     double minY = 0;
-    double maxX = size.width - mouseWidth;
+    // The canvas is narrower than the window beside a display cutout.
+    double maxX = (context.size ?? size).width - mouseWidth;
     double maxY = size.height - mouseHeight;
     newPosition = Offset(
       newPosition.dx.clamp(minX, maxX),
@@ -521,7 +524,9 @@ class _FloatingMouseState extends State<FloatingMouse> {
   }
 
   void _handlePointerDown(PointerDownEvent event) {
-    _resetCollapseTimer();
+    // Shrinking under a finger loses the release of the button it holds. The
+    // timer starts again when the finger is lifted.
+    _collapseTimer?.cancel();
     if (_isScrolling) return;
     if (_containsPosition(_scrollWheelUpKey, event.position) ||
         _containsPosition(_scrollWheelDownKey, event.position)) {
@@ -552,7 +557,7 @@ class _FloatingMouseState extends State<FloatingMouse> {
   }
 
   void _handlePointerMove(PointerMoveEvent event) {
-    _resetCollapseTimer();
+    _collapseTimer?.cancel();
     if (!_isScrolling || _scrollCenter == null || _lastSnappedAngle == null) {
       return;
     }

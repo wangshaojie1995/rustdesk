@@ -191,7 +191,7 @@ adb shell dumpsys display | tr -d '\r' | grep -o 'DisplayCutout{[^}]*}' | head -
 sleep 20
 anr
 
-for v in v155 before after; do
+for v in before prev after; do
   run_variant "$v"
 done
 exit 0

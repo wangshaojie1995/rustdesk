@@ -20,8 +20,7 @@ env:
   APK_RUN: "51744030654"
 jobs:
   apk:
-    # Ran once, in APK_RUN.
-    if: false
+    # Builds the PR's head; v155.apk, before.apk and the first fix alone (prev.apk) come from APK_RUN.
     runs-on: ubuntu-24.04
     timeout-minutes: 120
     env:
@@ -95,18 +94,16 @@ jobs:
             mv flutter/build/app/outputs/flutter-apk/app-x86_64-release.apk "apk/$1.apk"
           }
           build after
-          git show "$BASE_SHA:$F" > "$F"
-          git diff --stat
-          build before
           ls -l apk
           sha256sum apk/*
       - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
         with:
-          name: apk
-          path: apk
+          name: apk-head
+          path: apk/after.apk
           retention-days: 3
 
   test:
+    needs: apk
     runs-on: ubuntu-24.04
     timeout-minutes: 90
     strategy:
@@ -127,6 +124,11 @@ jobs:
           path: apk
           run-id: ${{ env.APK_RUN }}
           github-token: ${{ github.token }}
+      - run: mv apk/after.apk apk/prev.apk
+      - uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
+        with:
+          name: apk-head
+          path: apk
       - name: Tools
         run: |
           ls -l apk
