@@ -14,12 +14,19 @@ time. A tap "arrived" when a press was logged between that tap and the next touc
   6. expand the mouse where it is now, drag it, leave it alone until it shrinks by itself (7 s), and
      tap a row of points across the place it left
 
+Touches are written to the emulator's touch screen device with sendevent, as a finger makes them.
+`adb shell input` cannot drive the remote page: its events have size 1, and for those
+AccessibilityListener (flutter/lib/common.dart) repeats every event as a second pointer, a workaround
+for gestures an AccessibilityService injects, so a tap becomes a two-finger tap and a drag of the big
+mouse moves it twice as far.
+
 Layout of the mouse, from floating_mouse.dart at scale 1, in dp from the widget's top left corner:
 the widget is 112 x 138, the body 80 x 120 at (14, 18), the close button's disc 14 across with its
 centre at (103, 9), the drag area the lower 64 dp of the body. Shrinking moves the widget by (84, 12)
 and scales it to 0.3: the small body is 24 x 36.
 """
 import os
+import re
 import subprocess
 import sys
 import time
@@ -31,7 +38,10 @@ V, OUT, DPR = sys.argv[1], sys.argv[2], float(sys.argv[3])
 PAUSE = 1.2
 GREY = 158  # Colors.grey, the close button's disc
 BLUE = (47, 109, 181)  # the background clicks.py paints on the peer
+PEER = (1280, 800)  # the peer's screen, see e2e/server/start.sh
 TOUCHES = []  # (label, x px, y px, time)
+TOUCH = None  # the way touches are made, picked by calibrate()
+IMG = None  # the remote image on the phone's screen, px
 
 
 def run(*a):
@@ -52,26 +62,201 @@ def shot(name):
     return Image.open(p).convert("RGB")
 
 
+def sh(cmd):
+    return run("adb", "shell", cmd).stdout.decode(errors="replace")
+
+
+class Evdev:
+    """Writes multi-touch events to the touch screen's input device (needs adb root)."""
+
+    def __init__(self, w, h, mirrored=False):
+        self.name = "sendevent" + (", mirrored" if mirrored else "")
+        self.mirrored, self.screen, self.dev, self.tid = mirrored, (w, h), None, 0
+        txt = sh("getevent -lp")
+        with open(os.path.join(OUT, f"getevent-{V}.txt"), "w") as f:
+            f.write(txt)
+        for block in re.split(r"(?m)^add device \d+: ", txt)[1:]:
+            mx = re.search(r"ABS_MT_POSITION_X\s*:.*?max (\d+)", block)
+            my = re.search(r"ABS_MT_POSITION_Y\s*:.*?max (\d+)", block)
+            if not (mx and my):
+                continue
+            name = re.search(r'name:\s+"([^"]*)"', block)
+            pr = re.search(r"ABS_MT_PRESSURE\s*:.*?max (\d+)", block)
+            mj = re.search(r"ABS_MT_TOUCH_MAJOR\s*:.*?max (\d+)", block)
+            # A contact 6 units across only where that is a small part of the range: the size Android
+            # derives from it must not come out as 1.
+            dev = dict(path=block.split()[0], name=name.group(1) if name else "?", mx=int(mx.group(1)),
+                       my=int(my.group(1)), slot="ABS_MT_SLOT" in block, major=bool(mj) and int(mj.group(1)) >= 600,
+                       pressure=int(pr.group(1)) if pr else 0, btn="BTN_TOUCH" in block)
+            # The emulator has one device a display; the first display's is ..._multi_touch_1.
+            if self.dev is None or dev["name"].endswith("touch_1"):
+                self.dev = dev
+        m = re.search(r"Physical size: (\d+)x(\d+)", sh("wm size"))
+        self.natural = (int(m.group(1)), int(m.group(2))) if m else (min(w, h), max(w, h))
+        m = re.search(r"mRotation=ROTATION_(\d+)", sh("dumpsys window"))
+        self.rot = int(m.group(1)) // 90 if m else (1 if w > h else 0)
+        if self.dev:
+            self.name += f" on {self.dev['path']} ({self.dev['name']})"
+
+    def ok(self):
+        return self.dev is not None
+
+    def raw(self, x, y):
+        wn, hn = self.natural
+        rot = (self.rot + 2) % 4 if self.mirrored else self.rot
+        xn, yn = ((x, y), (wn - y, x), (wn - x, hn - y), (y, hn - x))[rot]
+        dev = self.dev
+        return (min(dev["mx"], max(0, round(xn * (dev["mx"] + 1) / wn))),
+                min(dev["my"], max(0, round(yn * (dev["my"] + 1) / hn))))
+
+    def _send(self, events):
+        return "".join(f"sendevent {self.dev['path']} {t} {c} {v};" for t, c, v in events)
+
+    def _down(self, x, y):
+        dev, (rx, ry) = self.dev, self.raw(x, y)
+        self.tid = self.tid % 9 + 1
+        ev = [(3, 47, 0), (3, 57, self.tid)] if dev["slot"] else []
+        ev += [(3, 53, rx), (3, 54, ry)]
+        if dev["major"]:
+            ev.append((3, 48, 6))
+        if dev["pressure"]:
+            ev.append((3, 58, max(1, dev["pressure"] // 2)))
+        if dev["btn"]:
+            ev.append((1, 330, 1))
+        return self._send(ev + ([] if dev["slot"] else [(0, 2, 0)]) + [(0, 0, 0)])
+
+    def _move(self, x, y):
+        rx, ry = self.raw(x, y)
+        return self._send([(3, 53, rx), (3, 54, ry)] + ([] if self.dev["slot"] else [(0, 2, 0)]) + [(0, 0, 0)])
+
+    def _up(self):
+        dev = self.dev
+        ev = [(3, 58, 0)] if dev["pressure"] else []
+        ev += [(3, 57, 4294967295)] if dev["slot"] else [(0, 2, 0)]
+        if dev["btn"]:
+            ev.append((1, 330, 0))
+        return self._send(ev + [(0, 0, 0)])
+
+    def tap(self, x, y):
+        sh(self._down(x, y) + "sleep 0.06;" + self._up())
+
+    def drag(self, x, y, dx, dy, ms):
+        n = max(6, ms // 50)
+        cmd = self._down(x, y) + "sleep 0.15;"
+        for i in range(1, n + 1):
+            cmd += self._move(x + dx * i / n, y + dy * i / n) + "sleep 0.02;"
+        sh(cmd + "sleep 0.15;" + self._up())
+
+    def down(self, x, y):
+        sh(self._down(x, y))
+
+    def up(self):
+        sh(self._up())
+
+
+class Monkey:
+    """A monkey script: DispatchPointer takes the size of the touch. Not tried unless sendevent fails."""
+    name = "monkey script"
+
+    def __init__(self):
+        self.gesture = 10
+
+    def ok(self):
+        return True
+
+    def _play(self, lines):
+        p = os.path.join(OUT, "monkey.txt")
+        with open(p, "w") as f:
+            f.write("type= raw events\ncount= 1\nspeed= 1.0\nstart data >>\n" + "\n".join(lines) + "\n")
+        run("adb", "push", p, "/data/local/tmp/touch.mks")
+        run("adb", "shell", "monkey", "-f", "/data/local/tmp/touch.mks", "1")
+
+    def _ptr(self, action, x, y):
+        g = self.gesture
+        return f"DispatchPointer({g},{g},{action},{x:.1f},{y:.1f},{0 if action == 1 else 1}.0,0.05,0,1.0,1.0,0,0)"
+
+    def tap(self, x, y):
+        self.gesture += 1
+        self._play([self._ptr(0, x, y), "UserWait(70)", self._ptr(1, x, y), "UserWait(30)"])
+
+    def drag(self, x, y, dx, dy, ms):
+        self.gesture += 1
+        n = max(6, ms // 50)
+        lines = [self._ptr(0, x, y), "UserWait(150)"]
+        for i in range(1, n + 1):
+            lines += [self._ptr(2, x + dx * i / n, y + dy * i / n), "UserWait(40)"]
+        self._play(lines + ["UserWait(150)", self._ptr(1, x + dx, y + dy), "UserWait(30)"])
+
+    def down(self, x, y):
+        self.gesture += 1
+        self._held = (x, y)
+        self._play([self._ptr(0, x, y), "UserWait(30)"])
+
+    def up(self):
+        self._play([self._ptr(1, *self._held), "UserWait(30)"])
+
+
 def tap(label, x, y, pause=PAUSE):
     TOUCHES.append((label, round(x), round(y), time.time()))
-    run("adb", "shell", "input", "tap", str(round(x)), str(round(y)))
+    TOUCH.tap(round(x), round(y))
     time.sleep(pause)
 
 
 def drag(label, x, y, dx, dy, ms):
     TOUCHES.append((label, round(x), round(y), time.time()))
-    run("adb", "shell", "input", "swipe", *(str(round(v)) for v in (x, y, x + dx, y + dy)), str(ms))
+    TOUCH.drag(round(x), round(y), round(dx), round(dy), ms)
     time.sleep(0.4)
 
 
-def clicks():
-    out = run("docker", "exec", "srv", "cat", "/tmp/clicks.log").stdout.decode()
+def remote(x, y):
+    """Where a touch at x, y px on the phone's screen is on the peer's screen."""
+    return ((x - IMG[0]) * PEER[0] / (IMG[2] - IMG[0]), (y - IMG[1]) * PEER[1] / (IMG[3] - IMG[1]))
+
+
+def calibrate(w, h):
+    """Picks the way to touch the screen that the remote page takes as one finger: a tap away from the
+    mouse has to arrive on the peer as a left click at the place it was made. That tap is the control."""
+    global TOUCH
+    d, notes = DPR, []
+    for i, drv in enumerate((Evdev(w, h), Evdev(w, h, mirrored=True), Monkey())):
+        if not drv.ok():
+            notes.append(f"{drv.name}: no touch screen device")
+            continue
+        TOUCH = drv
+        x, y = IMG[0] + (40 + 45 * i) * d, IMG[1] + 40 * d
+        want = remote(x, y)
+        t = time.time()
+        tap(f"control ({drv.name})", x, y, 1.6)
+        got = [c for c in clicks() if c[0] >= t and c[1] == 1]
+        near = [c for c in got if abs(c[2] - want[0]) <= 10 and abs(c[3] - want[1]) <= 10]
+        if near:
+            result("touch", f"{drv.name}")
+            result("control_tap", f"arrived, at {near[0][2:]} on the peer; the tap was made at ({want[0]:.0f}, {want[1]:.0f}) "
+                                  "of the remote screen")
+            return True
+        notes.append(f"{drv.name}: " + (f"a left click arrived at {got[0][2:]}, not at ({want[0]:.0f}, {want[1]:.0f})"
+                                         if got else "no left click arrived"))
+    with open(os.path.join(OUT, f"touchlog-{V}.txt"), "w") as f:
+        f.write(run("adb", "logcat", "-d", "-t", "400").stdout.decode(errors="replace"))
+    result("touch", "NO WAY found to make a one-finger tap: " + "; ".join(notes))
+    result("control_tap", "DID NOT ARRIVE")
+    return False
+
+
+def events():
+    """[(time, "press"|"release", button, x, y)] the peer recorded."""
+    out = run("docker", "exec", "-u", "ubuntu", "srv", "cat", "/tmp/clicks.log").stdout.decode()
     rows = (line.split() for line in out.splitlines())
-    return [(float(f[0]), int(f[1]), int(f[2]), int(f[3])) for f in rows if len(f) == 4]
+    return [(float(f[0]), f[1], int(f[2]), int(f[3]), int(f[4])) for f in rows if len(f) == 5]
+
+
+def clicks():
+    return [(e[0], e[2], e[3], e[4]) for e in events() if e[1] == "press"]
 
 
 def arrivals():
-    """[(label, x, y, (peer x, peer y) or None)] for every touch so far."""
+    """[(label, x, y, (peer x, peer y) or None)] for every touch so far: the first left click the peer
+    recorded between that touch and the next."""
     cl = clicks()
     out = []
     for i, (label, x, y, t) in enumerate(TOUCHES):
@@ -82,7 +267,7 @@ def arrivals():
 
 
 def clear_dots():
-    run("docker", "exec", "srv", "touch", "/tmp/clicks.log.clear")
+    run("docker", "exec", "-u", "ubuntu", "srv", "touch", "/tmp/clicks.log.clear")
     time.sleep(1.5)
 
 
@@ -177,6 +362,62 @@ def draw_map(base, body, pts, name):
         os.path.join(OUT, "shots", f"{V}-{name}-crop.png"))
 
 
+def extras(x4, y4):
+    """Two behaviours the fix does not touch, measured once. x4, y4: where the close button was when
+    the mouse last shrank; the small mouse is 7 dp left of and 23.7 dp below that point."""
+    d = DPR
+    if x4 is None:
+        return
+    # A. A virtual mouse button held without moving while the mouse shrinks by itself.
+    tap("expand-3", x4 - 7 * d, y4 + 23.7 * d, 0.5)
+    im = shot("s11-expanded-3")
+    c = disc(im, (x4 - 60 * d, y4 - 60 * d, x4 + 60 * d, y4 + 60 * d))
+    if c is None:
+        result("held_button", "close button NOT FOUND, not run")
+        return
+    x5, y5 = c[0], c[1]
+    lx, ly = round(x5 - 75 * d), round(y5 + 36 * d)
+    TOUCHES.append(("hold-left", lx, ly, time.time()))
+    t0 = time.time()
+    TOUCH.down(lx, ly)
+    time.sleep(4)
+    mid_hold = [e for e in events() if e[0] >= t0]
+    time.sleep(5.5)
+    im = shot("s12-held-9s")
+    shrank = disc(im, (x5 - 60 * d, y5 - 60 * d, x5 + 60 * d, y5 + 60 * d)) is None
+    TOUCH.up()
+    time.sleep(2)
+    ev = [e for e in events() if e[0] >= t0]
+    result("held_button", f"left button held 11 s without moving; after 4 s the peer had {[e[1] for e in mid_hold]}; "
+                          f"mouse shrank during the hold: {'yes' if shrank else 'no'}; after lifting the peer had "
+                          f"{[(e[1], round(e[0] - t0, 1)) for e in ev]}")
+
+    # B. The big mouse dragged to the right edge, then left alone until it shrinks.
+    TOUCHES.append(("after-hold", 0, 0, time.time()))
+    im = shot("s13-before-edge")
+    c = disc(im, (x5 - 60 * d, y5 - 60 * d, x5 + 60 * d, y5 + 60 * d))
+    if c is None:
+        tap("expand-4", x5 - 7 * d, y5 + 23.7 * d, 0.5)
+        c = disc(shot("s13b-expanded-4"), (x5 - 60 * d, y5 - 60 * d, x5 + 60 * d, y5 + 60 * d))
+    if c is None:
+        result("right_edge", "close button NOT FOUND, not run")
+        return
+    w, h = im.size
+    drag("drag-to-edge", c[0] - 49 * d, c[1] + 97 * d, w, 0, 2000)
+    im = shot("s14-big-at-edge")
+    band = (0, c[1] - 60 * d, w, c[1] + 160 * d)
+    e = disc(im, band)
+    low = min(c[1] + 150 * d, h - 72 * d)  # above the round button in the corner
+    bb = blob(im, (w - 80 * d, c[1] - 30 * d, w, low))
+    result("right_edge_big", f"close button {'visible at x=%.1fdp' % (e[0] / d) if e else 'NOT VISIBLE'}; what shows in the "
+                             f"last 80 dp of the screen: {'x %.1f..%.1fdp' % (bb[0] / d, bb[2] / d) if bb else 'nothing'} "
+                             f"(screen {w / d:.1f}dp wide)")
+    time.sleep(9.5)
+    im = shot("s15-small-at-edge")
+    bb = blob(im, (w - 80 * d, c[1] - 30 * d, w, low))
+    result("right_edge_small", f"after it shrank by itself: {'small mouse at x %.1f..%.1fdp' % (bb[0] / d, bb[2] / d) if bb else 'NO MOUSE ON SCREEN'}")
+
+
 def main():
     d = DPR
     os.makedirs(os.path.join(OUT, "shots"), exist_ok=True)
@@ -191,11 +432,12 @@ def main():
         result("remote_image", "NOT FOUND")
         return 1
     result("remote_image", f"x {img[0] / d:.1f}..{img[2] / d:.1f} y {img[1] / d:.1f}..{img[3] / d:.1f}dp")
+    global IMG
+    IMG = img
 
     # 1. control: also takes the remote cursor out of the way
-    tap("control", img[0] + 40 * d, img[1] + 40 * d)
-    got = arrivals()[-1][3]
-    result("control_tap", f"arrived, at {got} on the peer" if got else "DID NOT ARRIVE")
+    if not calibrate(w, h):
+        return 3
 
     # 2. find the mouse; expand it when it is shrunk; drag it
     mid = (max(cx - 170 * d, img[0] + 70 * d), max(top + 6 * d, img[1] + 4 * d),
@@ -218,19 +460,21 @@ def main():
     result("expanded", f"close button at ({x1 / d:.1f},{y1 / d:.1f})dp, disc {c[2]:.1f}x{c[3]:.1f}dp")
     dx, dy = 50 * d, 24 * d
     drag("drag-big", x1 - 49 * d, y1 + 97 * d, dx, dy, 700)
-    x2, y2 = x1 + dx, y1 + dy
+    c = disc(shot("s2b-dragged"), mid)
+    if c is None:
+        result("after_drag", "close button NOT FOUND after the drag")
+        return 1
+    x2, y2 = c[0], c[1]
+    result("after_drag", f"the finger moved by ({dx / d:.0f},{dy / d:.0f})dp, the mouse by "
+                         f"({(x2 - x1) / d:.1f},{(y2 - y1) / d:.1f})dp: close button at ({x2 / d:.1f},{y2 / d:.1f})dp")
 
     # 3. right of the big mouse, at the height of the middle of its body
     for off in (12, 30, 80):
         tap(f"beside {off}", x2 - 9 * d + off * d, y2 + 69 * d)
     im = shot("s3-beside-tapped")
     c = disc(im, mid)
-    if c is not None:
-        result("after_drag", f"mouse still big: yes; close button at ({c[0] / d:.1f},{c[1] / d:.1f})dp, "
-                             f"off the planned place by ({(c[0] - x2) / d:.1f},{(c[1] - y2) / d:.1f})dp")
-        x2, y2 = c[0], c[1]
-    else:
-        result("after_drag", "mouse still big: NO, it shrank before the taps beside it were done")
+    if c is None:
+        result("beside", "the mouse shrank before the taps beside it were done")
     body = (x2 - 89 * d, y2 + 9 * d, x2 - 9 * d, y2 + 129 * d)
 
     # 4. shrink it, move the small mouse away
@@ -281,6 +525,7 @@ def main():
         result("grid", f"{len(grid)} taps, all arrived")
 
     # 6. shrinking by itself
+    x4 = y4 = None
     tx, ty = mx - 230 * d, my - 75 * d
     sb = blob(shot("s7-before-second"), (tx - 50 * d, ty - 50 * d, tx + 75 * d, ty + 60 * d))
     if sb is None:
@@ -294,7 +539,8 @@ def main():
         else:
             x3, y3 = c[0], c[1]
             drag("drag-big-2", x3 - 49 * d, y3 + 97 * d, 0, 36 * d, 600)
-            x4, y4 = x3, y3 + 36 * d
+            c = disc(shot("s8b-dragged-again"), (x3 - 60 * d, y3 - 60 * d, x3 + 60 * d, y3 + 100 * d))
+            x4, y4 = (c[0], c[1]) if c else (x3, y3 + 36 * d)
             time.sleep(9.5)
             im = shot("s9-shrunk-by-itself")
             alone = disc(im, (x4 - 60 * d, y4 - 60 * d, x4 + 60 * d, y4 + 60 * d)) is None
@@ -308,13 +554,23 @@ def main():
                                        + " ".join(f"{a[0].split()[1]}:{'arrived' if a[3] else 'LOST'}" for a in row))
 
     arr = arrivals()
+    canvas = [a for a in arr if a[0].split()[0] in ("beside", "grid", "row") and a[3]]
+    off = [a for a in canvas if max(abs(a[3][0] - remote(a[1], a[2])[0]), abs(a[3][1] - remote(a[1], a[2])[1])) > 10]
     with open(os.path.join(OUT, f"touches-{V}.tsv"), "w") as f:
-        f.write("label\tx_px\ty_px\tpeer_x\tpeer_y\n")
+        f.write("label\tx_px\ty_px\tpeer_x\tpeer_y\texpected_peer_x\texpected_peer_y\n")
         for label, x, y, got in arr:
-            f.write(f"{label}\t{x}\t{y}\t{got[0] if got else ''}\t{got[1] if got else ''}\n")
+            want = remote(x, y)
+            f.write(f"{label}\t{x}\t{y}\t{got[0] if got else ''}\t{got[1] if got else ''}\t{want[0]:.0f}\t{want[1]:.0f}\n")
     beside = [a for a in arr if a[0].startswith("beside ")]
     result("beside_big_mouse", "taps right of the body's edge by dp: "
            + " ".join(f"{a[0].split()[1]}:{'arrived' if a[3] else 'LOST'}" for a in beside))
+    result("click_places", f"{len(canvas)} taps on the canvas arrived, {len(canvas) - len(off)} of them within 10 px of the "
+                           "place tapped" + ("; off: " + ", ".join(f"{a[0]} at {a[3]}" for a in off[:6]) if off else ""))
+    try:
+        extras(x4, y4)
+    except Exception:
+        traceback.print_exc()
+        result("extras", "FAILED with an exception")
     return 0
 
 

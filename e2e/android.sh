@@ -146,13 +146,17 @@ run_variant() { # v155|before|after
   step "$V: landscape, cutout on the left"
   rotate 1
   shot "$V-landscape"
-  docker exec srv sh -c ': > /tmp/clicks.log; touch /tmp/clicks.log.clear'
+  # As the recorder's user: /tmp is sticky, so root can neither truncate its log nor leave it a file it can remove.
+  docker exec -u ubuntu srv sh -c ': > /tmp/clicks.log; touch /tmp/clicks.log.clear'
   sleep 2
 
   step "$V: taps around the virtual mouse"
   python3 -I "$GITHUB_WORKSPACE/e2e/scenario.py" "$V" "$OUT" "$DPR"
-  docker exec srv cat /tmp/clicks.log > "$OUT/clicks-$V.log" 2>/dev/null
+  n=$?
+  docker exec -u ubuntu srv cat /tmp/clicks.log > "$OUT/clicks-$V.log" 2>/dev/null
   shot "$V-end"
+  # 3: no way to touch the screen as one finger; the other variants would fail the same way.
+  [ "$n" = 3 ] && exit 1
 
   rotate 0
   adb shell am force-stop "$PKG"
