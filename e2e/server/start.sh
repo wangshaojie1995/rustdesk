@@ -21,7 +21,7 @@ sleep 3
 $U -e DISPLAY=:0 srv xdotool mousemove 300 200 click 1
 sleep 1
 $U srv cat /tmp/clicks.log || true
-[ "$($U srv sh -c 'wc -l < /tmp/clicks.log')" = 1 ] || { echo "the click recorder logged nothing"; $U srv cat /tmp/clicks.out; exit 1; }
+[ "$($U srv sh -c 'grep -c " press 1 300 200" /tmp/clicks.log')" = 1 ] || { echo "the click recorder did not log the click"; $U srv cat /tmp/clicks.out; exit 1; }
 $U srv sh -c ': > /tmp/clicks.log; touch /tmp/clicks.log.clear'
 $U -d -e DISPLAY=:0 srv sh -c 'dbus-launch --exit-with-session rustdesk --server >/tmp/server.log 2>&1'
 for i in $(seq 1 40); do
